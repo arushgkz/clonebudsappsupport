@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">CMF Buds Companion</string>
+    <string name="widget_name">CMF Buds Battery</string>
+    <string name="widget_description">Shows the combined battery percentage reported by your earbuds.</string>
+</resources>

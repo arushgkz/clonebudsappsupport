@@ -1,0 +1,16 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+*/build/
+
+# Local machine paths (each developer/machine generates its own)
+local.properties
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+captures/
+.cxx/
