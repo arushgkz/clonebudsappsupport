@@ -17,6 +17,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -31,11 +36,18 @@ import com.cmfbuds.companion.audio.EqualizerController
 import com.cmfbuds.companion.bluetooth.HfpBatteryParser
 import com.cmfbuds.companion.data.AppPreferences
 import com.cmfbuds.companion.data.EarbudState
+import com.cmfbuds.companion.data.GateTriggerMode
+import com.cmfbuds.companion.lifetime.BatteryLifetimeEstimator
+import com.cmfbuds.companion.office.OfficeGeofenceManager
+import com.cmfbuds.companion.office.OfficeVolumeController
 import com.cmfbuds.companion.widget.BatteryWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -51,6 +63,10 @@ class EarbudMonitorService : Service() {
     private var headsetProxy: BluetoothHeadset? = null
     private var a2dpProxy: BluetoothA2dp? = null
     private var receiverRegistered = false
+    private var lastUsageTickMs: Long = 0L
+    private var usageTickerJob: Job? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var enteredViaWifi = false
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
@@ -96,6 +112,8 @@ class EarbudMonitorService : Service() {
                             lastUpdatedMs = System.currentTimeMillis()
                         )
                     }
+                    flushActiveUsage(stillConnected = true)
+                    BatteryLifetimeEstimator.onBatteryReading(applicationContext, percent)
                 }
 
                 // Fallback #1: Android's ACTION_BATTERY_LEVEL_CHANGED broadcast
@@ -118,6 +136,8 @@ class EarbudMonitorService : Service() {
                                 lastUpdatedMs = System.currentTimeMillis()
                             )
                         }
+                        flushActiveUsage(stillConnected = AppPreferences.earbudState.value.isConnected)
+                        BatteryLifetimeEstimator.onBatteryReading(applicationContext, level)
                     }
                 }
 
@@ -151,6 +171,10 @@ class EarbudMonitorService : Service() {
                                 }
                             )
                         }
+                        flushActiveUsage(stillConnected = true)
+                        if (fallbackLevel != null) {
+                            BatteryLifetimeEstimator.onBatteryReading(applicationContext, fallbackLevel)
+                        }
                     } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                         refreshConnectedDevices()
                     }
@@ -162,6 +186,7 @@ class EarbudMonitorService : Service() {
                         BluetoothAdapter.ERROR
                     )
                     if (adapterState == BluetoothAdapter.STATE_OFF) {
+                        flushActiveUsage(stillConnected = false)
                         saveStateAndNotify { prev -> prev.copy(isConnected = false) }
                     } else if (adapterState == BluetoothAdapter.STATE_ON) {
                         refreshConnectedDevices()
@@ -188,10 +213,13 @@ class EarbudMonitorService : Service() {
 
         val state = AppPreferences.loadEarbudState(this)
         startAsForeground(state)
+        BatteryLifetimeEstimator.refreshSnapshotAndReminder(this)
 
         registerReceiversIfNeeded()
+        registerWifiCallbackIfNeeded()
         bindBluetoothProxiesIfNeeded()
         refreshConnectedDevices()
+        evaluateCurrentWifiTrigger(OfficeGeofenceManager.readCurrentWifiSsid(this))
 
         if (intent?.action == ACTION_REFRESH) {
             EqualizerController.applySavedSettings(this)
@@ -202,6 +230,7 @@ class EarbudMonitorService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        flushActiveUsage(stillConnected = false)
         AmbientNoisePlayer.stop()
         if (receiverRegistered) {
             try {
@@ -209,6 +238,14 @@ class EarbudMonitorService : Service() {
             } catch (_: IllegalArgumentException) {
             }
             receiverRegistered = false
+        }
+        wifiCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {
+            }
+            wifiCallback = null
         }
         headsetProxy?.let {
             try {
@@ -257,6 +294,68 @@ class EarbudMonitorService : Service() {
         receiverRegistered = true
     }
 
+    private fun registerWifiCallbackIfNeeded() {
+        if (wifiCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+
+        val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val info = caps.transportInfo as? WifiInfo
+                    val ssid = OfficeGeofenceManager.normalizeSsid(info?.ssid)
+                        ?: OfficeGeofenceManager.readCurrentWifiSsid(applicationContext)
+                    evaluateCurrentWifiTrigger(ssid)
+                }
+
+                override fun onLost(network: Network) {
+                    handleWifiLost()
+                }
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    evaluateCurrentWifiTrigger(OfficeGeofenceManager.readCurrentWifiSsid(applicationContext))
+                }
+
+                override fun onLost(network: Network) {
+                    handleWifiLost()
+                }
+            }
+        }
+
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            wifiCallback = callback
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun evaluateCurrentWifiTrigger(currentSsid: String?) {
+        val gateState = AppPreferences.loadOfficeGateState(applicationContext)
+        if (!gateState.enabled) return
+        if (gateState.triggerMode != GateTriggerMode.WIFI && gateState.triggerMode != GateTriggerMode.BOTH) return
+
+        val targetSsid = OfficeGeofenceManager.normalizeSsid(gateState.officeWifiSsid) ?: return
+        if (currentSsid != null && currentSsid.equals(targetSsid, ignoreCase = true)) {
+            if (!enteredViaWifi && !gateState.isInsideGate) {
+                enteredViaWifi = true
+                OfficeVolumeController.onEnterOfficeGate(applicationContext, source = "Wi-Fi")
+            }
+        }
+    }
+
+    private fun handleWifiLost() {
+        if (!enteredViaWifi) return
+        enteredViaWifi = false
+        val gateState = AppPreferences.loadOfficeGateState(applicationContext)
+        if (!gateState.enabled) return
+        if (gateState.triggerMode != GateTriggerMode.WIFI && gateState.triggerMode != GateTriggerMode.BOTH) return
+        OfficeVolumeController.onExitOfficeGate(applicationContext, source = "Wi-Fi")
+    }
+
     private fun bindBluetoothProxiesIfNeeded() {
         val adapter = bluetoothAdapter ?: return
         try {
@@ -283,6 +382,7 @@ class EarbudMonitorService : Service() {
         }
 
         if (connectedDevices.isEmpty()) {
+            flushActiveUsage(stillConnected = false)
             AmbientNoisePlayer.stop()
             saveStateAndNotify { prev -> prev.copy(isConnected = false) }
             return
@@ -316,6 +416,37 @@ class EarbudMonitorService : Service() {
                     prev.lastUpdatedMs
                 }
             )
+        }
+        flushActiveUsage(stillConnected = true)
+        if (fallbackLevel != null) {
+            BatteryLifetimeEstimator.onBatteryReading(applicationContext, fallbackLevel)
+        }
+    }
+
+    @Synchronized
+    private fun flushActiveUsage(stillConnected: Boolean) {
+        val now = System.currentTimeMillis()
+        if (lastUsageTickMs > 0L) {
+            val elapsed = now - lastUsageTickMs
+            if (elapsed > 0L) {
+                BatteryLifetimeEstimator.recordActiveElapsed(applicationContext, elapsed)
+            }
+        }
+
+        if (stillConnected) {
+            lastUsageTickMs = now
+            if (usageTickerJob?.isActive != true) {
+                usageTickerJob = serviceScope.launch {
+                    while (isActive) {
+                        delay(60_000L)
+                        flushActiveUsage(stillConnected = true)
+                    }
+                }
+            }
+        } else {
+            lastUsageTickMs = 0L
+            usageTickerJob?.cancel()
+            usageTickerJob = null
         }
     }
 
@@ -369,10 +500,14 @@ class EarbudMonitorService : Service() {
         }
 
         val eqLabel = AppPreferences.getEqPreset(this).label
+        val remainingStr = BatteryLifetimeEstimator.computeSnapshot(this)
+            .estimatedRemainingHours
+            ?.let { String.format(" • ~%.1fh left", it) }
+            ?: ""
         val content = if (state.isConnected) {
-            "Battery: $batteryLabel (${state.batterySource}) • EQ: $eqLabel"
+            "Battery: $batteryLabel$remainingStr • EQ: $eqLabel"
         } else {
-            "Last known battery: $batteryLabel • EQ: $eqLabel"
+            "Last known: $batteryLabel$remainingStr • EQ: $eqLabel"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

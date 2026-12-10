@@ -63,4 +63,10 @@ dependencies {
     // Jetpack Glance for the home-screen battery widget
     implementation("androidx.glance:glance-appwidget:1.1.0")
     implementation("androidx.glance:glance-material3:1.1.0")
+
+    // Google Play Services Location for Office Gate geofencing
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+
+    // OpenStreetMap interactive map picker (zero API key required)
+    implementation("org.osmdroid:osmdroid-android:6.1.20")
 }
